@@ -27,7 +27,8 @@ for my $n (1 .. 400) {
   $db->begin();
   my %kw = map { $_ => JSON::true } grep { rand() < 0.3 } qw($seen $flagged $pinned);
   $db->add_message({ msgid => sprintf('M%x', int rand 1e9) . "_$n", thrid => 'T' . int(rand 60),
-                     internaldate => 1700000000 + int(rand 50), keywords => \%kw, isDraft => 0, isUnread => 1 }, \@in);
+                     internaldate => 1700000000 + int(rand 50), keywords => \%kw, isDraft => 0, isUnread => 1,
+                     msgsize => 1000 + $n }, \@in);
   $db->commit();
 }
 $db->begin();
@@ -79,6 +80,8 @@ my @shapes = (
   { filter => { inMailboxOtherThan => [] } },
   { filter => { inMailbox => 'mb2', notKeyword => '$seen' } },
   { filter => { operator => 'AND', conditions => [{ inMailbox => 'mb2' }, { notKeyword => '$seen' }, { inMailboxOtherThan => ['mb1'] }] } },
+  # a second inMailbox keeps the IN form while the first takes the join
+  { filter => { operator => 'AND', conditions => [{ inMailbox => 'mb1' }, { inMailbox => 'mb2' }] } },
   { filter => { operator => 'AND', conditions => [{ hasKeyword => '$pinned' }, { inMailboxOtherThan => ['mb3', 'nosuch'] }] } },
   { filter => { operator => 'AND', conditions => [] } },
   { filter => { inMailbox => 'mb1' }, sort => [$pinned, { property => 'receivedAt', isAscending => JSON::false }] },
@@ -110,6 +113,29 @@ for my $other ({ filter => { operator => 'OR', conditions => [{ inMailbox => 'mb
                { filter => { after => 'not a date' } },
                { sort => [{ property => 'subject' }] }) {
   ok(!fast_path($other), 'not the SQL path: ' . JSON->new->canonical->encode($other));
+}
+
+# A Perl-path filter that pins one mailbox reads only that mailbox's rows
+# (minSize is not answered in SQL, so these take the Perl path).  The
+# narrowing must not show in the answer: it is the same listing the SQL path
+# gives for the same filter.
+for my $m (@mb) {
+  for my $c (0, 1) {
+    my $coll = $c ? JSON::true : JSON::false;
+    my $fast = run('api_Email_query', { filter => { inMailbox => $m }, collapseThreads => $coll }, 0);
+    my $slow = run('api_Email_query', { filter => { inMailbox => $m, minSize => 1 }, collapseThreads => $coll }, 1);
+    is_deeply([@{$slow->[1]}{qw(ids total)}], [@{$fast->[1]}{qw(ids total)}],
+              "a pinned Perl-path query answers the mailbox listing ($m)");
+  }
+}
+
+# a false inMailbox filters nothing (the Perl path only tests a true
+# condition), so it must not pin a mailbox either
+for my $f ({ inMailbox => '' }, { inMailbox => '0' }) {
+  my $fast = run('api_Email_query', { filter => $f }, 0);
+  my $slow = run('api_Email_query', { filter => { %$f, minSize => 1 } }, 1);
+  is_deeply([@{$slow->[1]}{qw(ids total)}], [@{$fast->[1]}{qw(ids total)}],
+            "a false inMailbox pins nothing ($f->{inMailbox})");
 }
 
 # queryChanges: a snapshot from one path, the diff from the other, both ways
