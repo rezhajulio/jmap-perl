@@ -401,6 +401,62 @@ sub api_SearchSnippet_get {
 # Anything else loads every message in the account and filters and sorts it
 # in Perl, which on a large account takes seconds.  Both give the same order:
 # _post_sort's, whose final tie-break is msgid ascending.
+#
+# A filter that pins every answer to one mailbox -- a FilterCondition with
+# inMailbox, or a top-level AND holding one -- and never asks about a
+# thread's messages.  Then the whole-account read can be narrowed to that
+# mailbox's rows: _match still applies inMailbox itself, so the answer is
+# the same, and a search in one folder stops building 200,000 rows (800 ms
+# through DBD::SQLite) to keep 2,000 (10 ms).  A thread's keyword state spans
+# mailboxes, so a filter that asks about it must see every message.
+my %THREAD_CONDITION = map { $_ => 1 } qw(
+  allInThreadHaveKeyword someInThreadHaveKeyword noneInThreadHaveKeyword
+);
+
+sub _pinned_mailbox {
+  my ($filter) = @_;
+  return undef unless ref $filter eq 'HASH';
+  my @todo = ($filter);
+  my $pinned;
+  while (my $f = shift @todo) {
+    return undef unless ref $f eq 'HASH';
+    if (exists $f->{operator}) {
+      # only an AND narrows: a condition under OR or NOT may be absent
+      return undef unless ($f->{operator} // '') eq 'AND' && ref $f->{conditions} eq 'ARRAY';
+      push @todo, @{ $f->{conditions} };
+      next;
+    }
+    return undef if grep { $THREAD_CONDITION{$_} } keys %$f;
+    # _match only tests a condition that is true, so '' and '0' filter
+    # nothing there: pinning one would answer an empty list instead
+    next unless $f->{inMailbox};
+    return undef if ref $f->{inMailbox};
+    # two different mailboxes ANDed is an empty answer; let _match say so
+    return undef if defined $pinned && $pinned ne $f->{inMailbox};
+    $pinned = $f->{inMailbox};
+  }
+  return $pinned;
+}
+
+# The rows the Perl path starts from: every active message, or those of the
+# one mailbox the filter pins.
+sub _email_query_slow_rows {
+  my ($Self, $args) = @_;
+
+  my $pinned = defined $args->{filter} ? _pinned_mailbox($args->{filter}) : undef;
+  $pinned = undef if defined $pinned
+    && grep { ref $_ eq 'HASH' && ($_->{property} // '') =~ /InThreadHaveKeyword$/ }
+       @{ $args->{sort} || [] };
+
+  return $Self->{db}->dget('jmessages', { active => 1 }) unless defined $pinned;
+
+  my $dbh = $Self->{db}->dbh;
+  return $dbh->selectall_arrayref($dbh->prepare_cached(
+    'SELECT m.* FROM jmessagemap jm CROSS JOIN jmessages m'
+    . ' WHERE m.msgid = jm.msgid AND jm.jmailboxid = ? AND jm.active = 1 AND m.active = 1'),
+    {Slice => {}}, $Self->idmap($pinned));
+}
+
 sub _email_query_rows {
   my ($Self, $args) = @_;
   if (my $rows = $Self->_email_query_fast($args)) {
@@ -408,7 +464,7 @@ sub _email_query_rows {
     return $args->{collapseThreads} ? $Self->_collapse_messages($rows) : $rows;
   }
 
-  my $data = $Self->{db}->dget('jmessages', { active => 1 });
+  my $data = $Self->_email_query_slow_rows($args);
   # commit before applying the filter, because it might call out for searches
   $Self->commit();
 
@@ -452,6 +508,8 @@ sub _email_query_fast {
   my $kwvalue = "COALESCE(json_extract(COALESCE(NULLIF(m.keywords, ''), '{}'), ?), 0) <> 0";
 
   my (@where, @bind);
+  my $from = 'jmessages m';
+  my $joined = 0;
   my $dbh = $Self->{db}->dbh;
   for my $c (@conditions) {
     return undef unless ref $c eq 'HASH' && !exists $c->{operator};
@@ -459,9 +517,23 @@ sub _email_query_fast {
       return undef unless $FAST_CONDITION{$field};
     }
     # the Perl path tests each one for truth, and skips a false one
+    # Enter through jmessagemap's primary key, not from jmessages: an EXISTS
+    # (or a bare IN subquery, which SQLite answers with a bloom filter) read
+    # every message in the account, 10 to 30 times slower for a small mailbox
+    # in a large account and still slower when the mailbox holds most of it.
+    # CROSS JOIN, not JOIN, so the planner cannot put jmessages first.
+    # (jmailboxid, msgid) is unique, so this cannot duplicate a row; a second
+    # inMailbox in the same filter keeps the IN form.
     if ($c->{inMailbox}) {
       return undef if ref $c->{inMailbox};
-      push @where, 'EXISTS (SELECT 1 FROM jmessagemap mm WHERE mm.msgid = m.msgid AND mm.jmailboxid = ? AND mm.active = 1)';
+      if ($joined) {
+        push @where, 'm.msgid IN (SELECT msgid FROM jmessagemap WHERE jmailboxid = ? AND active = 1)';
+      }
+      else {
+        $joined = 1;
+        $from = 'jmessagemap jm CROSS JOIN jmessages m';
+        push @where, 'm.msgid = jm.msgid', 'jm.jmailboxid = ? AND jm.active = 1';
+      }
       push @bind, $Self->idmap($c->{inMailbox});
     }
     if ($c->{inMailboxOtherThan}) {
@@ -509,7 +581,7 @@ sub _email_query_fast {
   }
   push @order, 'm.msgid';
 
-  my $sql = 'SELECT m.msgid, m.thrid, m.jmodseq FROM jmessages m WHERE m.active = 1'
+  my $sql = "SELECT m.msgid, m.thrid, m.jmodseq FROM $from WHERE m.active = 1"
     . join('', map { " AND $_" } @where) . ' ORDER BY ' . join(', ', @order);
   return $dbh->selectall_arrayref($dbh->prepare_cached($sql), {Slice => {}}, @bind, @orderbind);
 }
