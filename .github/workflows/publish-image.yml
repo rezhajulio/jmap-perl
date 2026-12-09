@@ -8,7 +8,8 @@ on:
 env:
   REGISTRY: ghcr.io
   # Not github.repository: the repo is jmap-perl, the image is jmap-proxy.
-  IMAGE_NAME: jmapio/jmap-proxy
+  # The owner, not the name: a fork publishes into its own namespace.
+  IMAGE_NAME: ${{ github.repository_owner }}/jmap-proxy
 
 jobs:
   # Each architecture builds natively on its own runner and pushes an
